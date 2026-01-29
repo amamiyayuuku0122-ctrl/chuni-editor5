@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>チュウニズム風譜面エディタ</title>
+<style>
+body { font-family: sans-serif; }
+#container { display: flex; gap: 10px; }
+#canvasWrapper { position: relative; }
+canvas { border:1px solid #333; background:#111; }
+#panel { width: 250px; }
+button { margin-top:5px; width:100%; }
+</style>
+</head>
+<body>
+
+<h2>ブラウザ譜面エディタ</h2>
+
+<input type="file" id="songInput" accept="audio/*">
+<label>オフセット(ms): <input type="number" id="offsetInput" value="0"></label>
+<label>BPM: <input type="number" id="bpmInput" value="160"></label>
+
+<div id="container">
+  <div id="canvasWrapper">
+    <canvas id="laneCanvas" width="800" height="400"></canvas>
+    <canvas id="timelineCanvas" width="800" height="80"></canvas>
+  </div>
+  <div id="panel">
+    <p>選択ノーツ操作</p>
+    <button id="addMiddleBtn">中間点追加</button>
+    <button id="deleteMiddleBtn">中間点削除</button>
+    <button id="saveBtn">JSON保存</button>
+    <button id="loadBtn">JSON読み込み</button>
+    <p id="scorePreview">スコア: 0 | 最大コンボ: 0</p>
+  </div>
+</div>
+
+<script>
+const canvas = document.getElementById('laneCanvas');
+const timelineCanvas = document.getElementById('timelineCanvas');
+const ctx = canvas.getContext('2d');
+const tCtx = timelineCanvas.getContext('2d');
+
+const laneCount = 12;
+let chart = { laneStyle:{darkness:0.5}, notes:[], noteSpeed:6, bpm:160, offset:0, speedChanges:[], stops:[], songFile:null };
+let undoStack = [];
+
+let audio = new Audio();
+let isPlaying = false;
+let selectedNote = null;
+let isDraggingNote = false;
+let dragOffset = {x:0,y:0};
+
+// -------------------- Undo --------------------
+function saveState() {
+  undoStack.push(JSON.stringify(chart));
+  if(undoStack.length>50) undoStack.shift();
+}
+window.addEventListener('keydown', e => {
+  if(e.ctrlKey && e.key==='z') {
+    if(undoStack.length>0){
+      const last = undoStack.pop();
+      chart = JSON.parse(last);
+    }
+  }
+});
+
+// -------------------- 曲操作 --------------------
+document.getElementById('songInput').addEventListener('change', e=>{
+  const file = e.target.files[0];
+  if(!file) return;
+  audio.src = URL.createObjectURL(file);
+  audio.load();
+});
+
+window.addEventListener('keydown', e=>{
+  if(e.code==='Space'){
+    e.preventDefault();
+    audio.currentTime = parseInt(document.getElementById('offsetInput').value)/1000;
+    audio.play(); isPlaying=true;
+  }else if(e.code==='KeyD'){ audio.pause(); isPlaying=false; }
+});
+
+// -------------------- ノーツ色 --------------------
+function getNoteColor(note){
+  switch(note.judgeType){
+    case "TAP": return "#ff0000";
+    case "EX_TAP": return "#ffff00";
+    case "HOLD": return "#ff8800";
+    case "SLIDE": return "#00ffff";
+    case "AIR_UP": return "#00ff00";
+    case "AIR_DOWN": return "#ff00ff";
+    case "AIR_ACTION": return "#ff99cc";
+    case "AIR_CRASH": return note.color||"#ff00ff";
+    default: return "#ffffff";
+  }
+}
+
+// -------------------- ノーツ操作 --------------------
+canvas.addEventListener('mousedown', e=>{
+  const rect = canvas.getBoundingClientRect();
+  const x = e.clientX-rect.left;
+  const y = e.clientY-rect.top;
+  const laneWidth = canvas.width/laneCount;
+
+  selectedNote = null;
+  for(let i=chart.notes.length-1;i>=0;i--){
+    const n = chart.notes[i];
+    let nx = n.lane*laneWidth;
+    let ny = Math.min(n.startY,n.endY);
+    let nw = (n.judgeType==="SLIDE")?n.length:laneWidth-4;
+    let nh = n.length||10;
+    if(x>=nx && x<=nx+nw && y>=ny && y<=ny+nh){
+      selectedNote = n;
+      dragOffset.x = x-nx;
+      dragOffset.y = y-ny;
+      isDraggingNote = true;
+      saveState();
+      break;
+    }
+  }
+});
+canvas.addEventListener('mousemove', e=>{
+  if(!isDraggingNote || !selectedNote) return;
+  const rect = canvas.getBoundingClientRect();
+  const x = e.clientX-rect.left;
+  const y = e.clientY-rect.top;
+  const laneWidth = canvas.width/laneCount;
+
+  // レーン更新
+  let newLane = Math.floor((x-dragOffset.x+laneWidth/2)/laneWidth);
+  selectedNote.lane = Math.max(0,Math.min(laneCount-1,newLane));
+
+  // Y位置更新
+  let deltaY = y-dragOffset.y;
+  let height = selectedNote.length||10;
+  selectedNote.startY = Math.max(0,Math.min(canvas.height-height,deltaY));
+  if(selectedNote.endY!==undefined) selectedNote.endY=selectedNote.startY+height;
+
+  // 中間点相対移動
+  if(selectedNote.middlePoints){
+    let oldStart = selectedNote.startY;
+    selectedNote.middlePoints = selectedNote.middlePoints.map(mp=>mp-oldStart+selectedNote.startY);
+  }
+});
+canvas.addEventListener('mouseup',()=>{ isDraggingNote=false; });
+canvas.addEventListener('mouseleave',()=>{ isDraggingNote=false; });
+
+// -------------------- 中間点操作 --------------------
+document.getElementById('addMiddleBtn').addEventListener('click', ()=>{
+  if(selectedNote){
+    if(!selectedNote.middlePoints) selectedNote.middlePoints=[];
+    const midY = (selectedNote.startY + (selectedNote.endY||selectedNote.startY))/2;
+    selectedNote.middlePoints.push(midY);
+  }
+});
+document.getElementById('deleteMiddleBtn').addEventListener('click', ()=>{
+  if(selectedNote && selectedNote.middlePoints) selectedNote.middlePoints.pop();
+});
+
+// -------------------- JSON保存/読み込み --------------------
+document.getElementById('saveBtn').addEventListener('click', ()=>{
+  let fileName = prompt("ファイル名を入力", "chart");
+  if(!fileName) fileName="chart";
+  const json = JSON.stringify(chart,null,2);
+  const blob = new Blob([json], {type:"application/json"});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download=fileName+".json"; a.click();
+  URL.revokeObjectURL(url);
+});
+document.getElementById('loadBtn').addEventListener('click', ()=>{
+  const input = document.createElement('input');
+  input.type='file'; input.accept='.json';
+  input.onchange=e=>{
+    const file = e.target.files[0];
+    if(!file) return;
+    const reader = new FileReader();
+    reader.onload=event=>{
+      chart = JSON.parse(event.target.result);
+    };
+    reader.readAsText(file);
+  };
+  input.click();
+});
+
+// -------------------- 描画 --------------------
+function draw(){
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  tCtx.clearRect(0,0,timelineCanvas.width,timelineCanvas.height);
+
+  const laneWidth = canvas.width/laneCount;
+  const gray = Math.floor(128*(1-chart.laneStyle.darkness));
+
+  // レーン
+  ctx.fillStyle=`rgb(${gray},${gray},${gray})`;
+  for(let i=0;i<laneCount;i++) ctx.fillRect(i*laneWidth,0,laneWidth-2,canvas.height);
+
+  // ノーツ描画
+  chart.notes.forEach(n=>{
+    let y=n.startY;
+    let height=n.length||10;
+    let grad = ctx.createLinearGradient(0,y,0,y+height);
+    grad.addColorStop(0,getNoteColor(n));
+    grad.addColorStop(1,"#000000");
+    ctx.fillStyle = grad;
+
+    if(n===selectedNote){
+      ctx.strokeStyle="yellow";
+      ctx.lineWidth=2;
+      ctx.strokeRect(n.lane*laneWidth, Math.min(n.startY,n.endY), (n.judgeType==="SLIDE"?n.length:laneWidth-4), height);
+    }
+
+    ctx.fillRect(n.lane*laneWidth, Math.min(n.startY,n.endY), (n.judgeType==="SLIDE"?n.length:laneWidth-4), height);
+
+    // 中間点描画
+    if(n.middlePoints){
+      n.middlePoints.forEach(mp=>{
+        let gradPt = ctx.createRadialGradient(n.lane*laneWidth+laneWidth/2, mp,2,n.lane*laneWidth+laneWidth/2, mp,5);
+        gradPt.addColorStop(0,"#fff");
+        gradPt.addColorStop(1,"#000");
+        ctx.fillStyle=gradPt;
+        ctx.beginPath();
+        ctx.arc(n.lane*laneWidth+laneWidth/2,mp,4,0,Math.PI*2);
+        ctx.fill();
+      });
+    }
+  });
+
+  // タイムライン
+  chart.notes.forEach(n=>{
+    const timelineX = (n.startY/canvas.height)*timelineCanvas.width;
+    tCtx.fillStyle=getNoteColor(n);
+    tCtx.fillRect(timelineX,20,6,20);
+  });
+
+  // スコアプレビュー
+  const tapCount = chart.notes.filter(n=>n.judgeType==="TAP").length;
+  const airCount = chart.notes.filter(n=>n.judgeType==="AIR_UP"||n.judgeType==="AIR_DOWN").length;
+  const slideCount = chart.notes.filter(n=>n.judgeType==="SLIDE").length;
+  const score = tapCount*1000 + airCount*1500 + slideCount*1200;
+  const maxCombo = chart.notes.length;
+  document.getElementById('scorePreview').innerText = `スコア: ${score} | 最大コンボ: ${maxCombo}`;
+
+  requestAnimationFrame(draw);
+}
+draw();
+</script>
+</body>
+</html>

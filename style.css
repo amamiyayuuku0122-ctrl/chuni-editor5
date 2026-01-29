@@ -1,0 +1,4 @@
+body { font-family: sans-serif; }
+#toolbar { margin-bottom: 10px; }
+canvas { border: 1px solid black; display: block; margin-bottom: 10px; }
+#scorePreview { margin-top: 5px; }
